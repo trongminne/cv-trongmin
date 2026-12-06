@@ -1,18 +1,33 @@
 import { GoogleGenAI } from '@google/genai'
 import { FALLBACK_LIVE_MODELS, type LiveModelOption, type ResolvedCabinAuth } from './types'
 
+const EXCLUDED_MODEL_KEYWORDS = [
+  'lyria',
+  'tts',
+  'thinking-dialog',
+  'imagen',
+  'image',
+  'veo',
+  'embedding',
+  'robotics',
+  'computer-use',
+  'aqa',
+]
+
 function scoreModel(id: string, displayName: string): number {
   const lower = `${id} ${displayName}`.toLowerCase()
   let score = 10
-  if (lower.includes('native-audio')) score += 100
-  if (lower.includes('live')) score += 60
+  // Prioritize proven low-latency Gemini 2.5 Native Audio models first
+  if (lower.includes('gemini-2.5-flash-native-audio-preview-12-2025')) score += 160
+  if (lower.includes('gemini-2.5-flash-native-audio-preview-09-2025')) score += 145
+  if (lower.includes('gemini-2.5-flash-native-audio')) score += 130
+  if (lower.includes('native-audio')) score += 90
+  if (lower.includes('live')) score += 65
   if (lower.includes('flash')) score += 40
-  if (lower.includes('3.') || lower.includes('-3-')) score += 35
   if (lower.includes('2.5')) score += 30
-  if (lower.includes('12-2025') || lower.includes('2026')) score += 20
-  if (lower.includes('09-2025')) score += 15
-  if (lower.includes('2.0')) score += 5
-  if (lower.includes('deprecated') || lower.includes('legacy')) score -= 80
+  if (lower.includes('3.1') || lower.includes('3-')) score += 25
+  if (lower.includes('2.0')) score += 10
+  if (lower.includes('deprecated') || lower.includes('legacy')) score -= 120
   return score
 }
 
@@ -24,7 +39,7 @@ export function sanitizeGeminiKey(raw: string): string {
 }
 
 /**
- * Queries models supporting `bidiGenerateContent` on the user's Google AI Studio account.
+ * Queries real speech models supporting `bidiGenerateContent` on the user's Google AI Studio account.
  */
 export async function discoverLiveModelsFromClientKey(rawKey: string): Promise<LiveModelOption[]> {
   const apiKey = sanitizeGeminiKey(rawKey)
@@ -36,7 +51,7 @@ export async function discoverLiveModelsFromClientKey(rawKey: string): Promise<L
     return FALLBACK_LIVE_MODELS
   }
 
-  const ai = new GoogleGenAI({ apiKey, httpOptions: { apiVersion: 'v1alpha' } })
+  const ai = new GoogleGenAI({ apiKey })
   const pager = await ai.models.list({ config: { pageSize: 100 } })
   const found: LiveModelOption[] = []
   const seen = new Set<string>()
@@ -44,17 +59,15 @@ export async function discoverLiveModelsFromClientKey(rawKey: string): Promise<L
   for await (const model of pager) {
     const rawName = model.name || ''
     const id = rawName.replace(/^models\//, '').trim()
-    if (!id || seen.has(id)) continue
+    const lowerId = id.toLowerCase()
+    if (!id || seen.has(id) || !lowerId.startsWith('gemini')) continue
+    if (EXCLUDED_MODEL_KEYWORDS.some((kw) => lowerId.includes(kw))) continue
 
     const actions = model.supportedActions || []
-    const supportsBidi =
-      actions.some((a) => a.toLowerCase().includes('bidigeneratecontent')) ||
-      id.includes('native-audio') ||
-      id.includes('-live')
-
+    const supportsBidi = actions.some((a) => a.toLowerCase().includes('bidigeneratecontent'))
     if (!supportsBidi) continue
-    seen.add(id)
 
+    seen.add(id)
     const displayName = model.displayName || id
     found.push({
       id,
@@ -70,10 +83,10 @@ export async function discoverLiveModelsFromClientKey(rawKey: string): Promise<L
 }
 
 /**
- * Resolves authentication from the user-entered Gemini API Key (`AQ.Ab8...`, `AIza...`, or `auth_tokens/...`).
- * Mints a short-lived `v1alpha` Ephemeral Token when supported, or connects directly via `v1alpha`.
+ * Resolves authentication directly using standard `v1beta` `BidiGenerateContent` for API keys
+ * (`AQ.Ab8...` / `AIza...`), or `v1alpha` if an `auth_tokens/...` token is supplied directly.
  */
-export async function resolveClientKeyAuth(rawKey: string, preferMintEphemeral = true): Promise<ResolvedCabinAuth> {
+export async function resolveClientKeyAuth(rawKey: string): Promise<ResolvedCabinAuth> {
   const cleaned = sanitizeGeminiKey(rawKey)
   if (!cleaned) {
     throw new Error('Vui lòng nhập Gemini API Key để bắt đầu phiên dịch Cabin.')
@@ -94,36 +107,9 @@ export async function resolveClientKeyAuth(rawKey: string, preferMintEphemeral =
     // Best-effort model check; connection proceeds cleanly
   }
 
-  if (preferMintEphemeral) {
-    try {
-      const ai = new GoogleGenAI({
-        apiKey: cleaned,
-        httpOptions: { apiVersion: 'v1alpha' },
-      })
-      const now = Date.now()
-      const tokenRes = await ai.authTokens.create({
-        config: {
-          uses: 0,
-          expireTime: new Date(now + 4 * 60 * 60 * 1000).toISOString(),
-          newSessionExpireTime: new Date(now + 2 * 60 * 60 * 1000).toISOString(),
-        },
-      })
-      if (tokenRes.name) {
-        return {
-          credential: tokenRes.name,
-          apiVersion: 'v1alpha',
-          isEphemeralToken: true,
-          discoveredModels,
-        }
-      }
-    } catch {
-      // Fallback cleanly to direct v1alpha WebSocket connection
-    }
-  }
-
   return {
     credential: cleaned,
-    apiVersion: 'v1alpha',
+    apiVersion: 'v1beta',
     isEphemeralToken: false,
     discoveredModels,
   }

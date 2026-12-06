@@ -125,9 +125,9 @@ export const CABIN_LANGUAGES: LanguageOption[] = [
 ]
 
 export const QUICK_LANGUAGE_PRESETS: LanguagePairPreset[] = [
+  { id: 'vi-en-bi', label: '🇻🇳 Việt ↔ 🇺🇸 Anh (2 chiều tự động)', direction: 'bidirectional', sourceCode: 'vi', targetCode: 'en' },
   { id: 'en-vi', label: '🇺🇸 Anh → 🇻🇳 Việt (Hội nghị)', direction: 'unidirectional', sourceCode: 'en', targetCode: 'vi' },
   { id: 'vi-en', label: '🇻🇳 Việt → 🇺🇸 Anh (Keynote)', direction: 'unidirectional', sourceCode: 'vi', targetCode: 'en' },
-  { id: 'en-vi-bi', label: '🇺🇸 Anh ↔ 🇻🇳 Việt (Đàm phán 2 chiều)', direction: 'bidirectional', sourceCode: 'en', targetCode: 'vi' },
   { id: 'ja-vi', label: '🇯🇵 Nhật → 🇻🇳 Việt', direction: 'unidirectional', sourceCode: 'ja', targetCode: 'vi' },
   { id: 'ja-vi-bi', label: '🇯🇵 Nhật ↔ 🇻🇳 Việt (Song phương)', direction: 'bidirectional', sourceCode: 'ja', targetCode: 'vi' },
   { id: 'ko-vi', label: '🇰🇷 Hàn → 🇻🇳 Việt', direction: 'unidirectional', sourceCode: 'ko', targetCode: 'vi' },

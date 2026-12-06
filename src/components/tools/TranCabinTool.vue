@@ -103,9 +103,10 @@ const effectiveModelId = computed(() =>
 // ============================================================================
 // 2. Simultaneous Interpretation Language, Voice & Context State
 // ============================================================================
-const direction = ref<InterpretationDirection>('unidirectional')
-const sourceLangCode = ref('en')
-const targetLangCode = ref('vi')
+// Default to Bi-directional (Vietnamese <-> English) so speaking EITHER language works immediately!
+const direction = ref<InterpretationDirection>('bidirectional')
+const sourceLangCode = ref('vi')
+const targetLangCode = ref('en')
 const selectedVoiceId = ref('Kore')
 const noInterruption = ref(true)
 const vadSilenceMs = ref(450)
@@ -154,6 +155,8 @@ const statusDetail = ref('Sẵn sàng kết nối buồng dịch Cabin')
 const errorBanner = ref('')
 const hasResumptionHandle = ref(false)
 const totalTokensUsed = ref(0)
+const txPacketsCount = ref(0)
+const rxAudioPacketsCount = ref(0)
 
 const sessionStartedAt = ref<number | null>(null)
 const elapsedMs = ref(0)
@@ -324,7 +327,7 @@ function clearApiKey() {
 }
 
 async function resolveSessionAuth(): Promise<ResolvedCabinAuth> {
-  return resolveClientKeyAuth(clientApiKey.value, true)
+  return resolveClientKeyAuth(clientApiKey.value)
 }
 
 // ============================================================================
@@ -458,13 +461,19 @@ async function startCabinSession() {
         ? 'Đang mở hộp thoại chọn Tab / System Audio (nhớ tích chọn Share Audio)...'
         : 'Đang khởi tạo AudioWorklet 16kHz DSP & xin quyền Microphone...'
 
+    txPacketsCount.value = 0
+    rxAudioPacketsCount.value = 0
+
     // 1. Start Web Audio Worklet Capture & Cabin Mixer FIRST (requires user gesture for getDisplayMedia / AudioContext!)
     const { streamLabel } = await audioMixer.startCapture({
       sourceMode: sourceMode.value,
       micDeviceId: selectedMicId.value || undefined,
       settings: { ...mixerConfig },
       onPcm16kBase64: (base64Pcm) => {
-        activeProvider?.sendAudioPcm16k(base64Pcm)
+        if (status.value === 'connected') {
+          txPacketsCount.value += 1
+          activeProvider?.sendAudioPcm16k(base64Pcm)
+        }
       },
       onSourceEnded: (reason) => {
         emit('log', reason)
@@ -504,6 +513,7 @@ async function startCabinSession() {
           if (detail) statusDetail.value = detail
         },
         onAudioChunk: (pcm24k, rate) => {
+          rxAudioPacketsCount.value += 1
           audioMixer.enqueueAiPcmChunk(pcm24k, rate)
         },
         onInputTranscript: (text, isFinal, replaceInterim) => {
@@ -585,6 +595,15 @@ function toggleInputMute() {
     emit('log', 'Đã tạm tắt thu âm đầu vào (giữ nguyên kết nối Cabin).')
   } else {
     emit('log', 'Đã mở lại thu âm đầu vào.')
+  }
+}
+
+async function handleTestSpeaker() {
+  try {
+    await audioMixer.playTestChime()
+    showToast('Đã phát âm thanh kiểm tra loa!', '🔊')
+  } catch {
+    showToast('Không thể phát âm thanh kiểm tra loa.', '⚠️')
   }
 }
 
@@ -869,7 +888,11 @@ function clearTranscriptHistory() {
           <template v-if="activeStreamLabel"> • Nguồn: <span class="text-emerald-400">{{ activeStreamLabel }}</span></template>
         </span>
         <span style="color: var(--text-dim)">
-          Engine: {{ effectiveModelId }} • Voice: {{ selectedVoice.name }}
+          <template v-if="isSessionActive">
+            <span class="text-sky-300">Thu: {{ txPacketsCount }} gói</span> •
+            <span class="text-emerald-300">Dịch: {{ rxAudioPacketsCount }} gói</span> •
+          </template>
+          {{ effectiveModelId }} • {{ selectedVoice.name }}
         </span>
       </div>
 
@@ -1184,9 +1207,14 @@ function clearTranscriptHistory() {
               <SlidersHorizontal class="h-4 w-4 text-emerald-400" />
               <span>Nguồn Thu & Cabin Audio Mixer</span>
             </h3>
-            <span class="rounded-full border border-emerald-400/35 bg-emerald-400/10 px-2.5 py-0.5 font-mono text-[10px] font-bold text-emerald-300">
-              16kHz IN / 24kHz OUT
-            </span>
+            <button
+              type="button"
+              class="inline-flex cursor-pointer items-center gap-1 rounded-full border border-emerald-400/40 bg-emerald-400/12 px-2.5 py-0.5 font-mono text-[10px] font-bold text-emerald-300 transition hover:bg-emerald-400/25"
+              @click="handleTestSpeaker"
+            >
+              <Volume2 class="h-3 w-3" />
+              <span>Thử Loa</span>
+            </button>
           </div>
 
           <!-- 2 Capture Modes: Mic vs Tab/System Audio -->

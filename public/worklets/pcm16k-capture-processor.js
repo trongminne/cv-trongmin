@@ -1,14 +1,16 @@
 /**
  * TRAN_CABIN — Real-time 16kHz Mono 16-bit Little-Endian PCM AudioWorkletProcessor
- * Runs on the dedicated Web Audio rendering thread (zero UI blocking).
- * Downsamples any hardware AudioContext sampleRate (48kHz / 44.1kHz / 16kHz)
- * cleanly to 16,000 Hz Mono Int16LE frames (1024 samples = 64ms per packet).
+ * Runs on the dedicated Web Audio rendering thread.
+ * Downsamples native hardware AudioContext sampleRate (e.g. 48kHz / 44.1kHz)
+ * cleanly to 16,000 Hz Mono Int16LE frames (1600 samples = 100ms per packet).
+ * Outputs silence (zeros) to outputs[0] so it can connect directly to destination
+ * without a 0-gain node (preventing Chromium silent-subgraph culling).
  */
 class Pcm16kCaptureProcessor extends AudioWorkletProcessor {
   constructor() {
     super()
     this._targetRate = 16000
-    this._frameSamples = 1024 // 64ms @ 16kHz -> snappy simultaneous streaming
+    this._frameSamples = 1600 // 100ms @ 16kHz -> optimal VAD chunk size for Gemini Live
     this._outBuffer = new ArrayBuffer(this._frameSamples * 2)
     this._outView = new DataView(this._outBuffer)
     this._writeIndex = 0
@@ -16,6 +18,7 @@ class Pcm16kCaptureProcessor extends AudioWorkletProcessor {
     this._accumSum = 0
     this._accumCount = 0
     this._muted = false
+    this._preGain = 1.35 // Gentle mic boost so laptop mics trigger server VAD cleanly
 
     this.port.onmessage = (event) => {
       if (event.data && event.data.type === 'set-muted') {
@@ -25,7 +28,8 @@ class Pcm16kCaptureProcessor extends AudioWorkletProcessor {
   }
 
   _pushMonoSample16k(sampleFloat) {
-    const clamped = sampleFloat > 1 ? 1 : sampleFloat < -1 ? -1 : sampleFloat
+    const boosted = sampleFloat * this._preGain
+    const clamped = boosted > 1 ? 1 : boosted < -1 ? -1 : boosted
     const int16 = clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767)
     this._outView.setInt16(this._writeIndex * 2, int16, true) // Explicit Little-Endian
     this._writeIndex += 1
@@ -62,7 +66,6 @@ class Pcm16kCaptureProcessor extends AudioWorkletProcessor {
       return true
     }
 
-    // Anti-aliased box-averaging downsampler from hardware rate (e.g. 48000/44100) -> 16000 Hz
     const ratio = inRate / this._targetRate
     for (let i = 0; i < inLen; i++) {
       const mono = ch1 ? (ch0[i] + ch1[i]) * 0.5 : ch0[i]

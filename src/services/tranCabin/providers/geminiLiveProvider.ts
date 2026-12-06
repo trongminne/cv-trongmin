@@ -1,7 +1,9 @@
 import {
   ActivityHandling,
+  EndSensitivity,
   GoogleGenAI,
   Modality,
+  StartSensitivity,
   type LiveConnectConfig,
   type LiveServerMessage,
   type Session,
@@ -11,6 +13,7 @@ import type {
   IRealtimeInterpreterProvider,
   InterpreterProviderEvents,
   InterpreterSessionConfig,
+  LiveModelOption,
 } from '../types'
 
 function base64ToArrayBuffer(base64: string): ArrayBuffer {
@@ -52,17 +55,77 @@ export class GeminiLiveS2STProvider implements IRealtimeInterpreterProvider {
   private isConnecting = false
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private reconnectAttempts = 0
-  private readonly maxReconnectAttempts = 5
+  private readonly maxReconnectAttempts = 4
   private resumptionHandle: string | undefined = undefined
   private resolvedModelId = ''
+  private discoveredPool: LiveModelOption[] = []
+  private useMinimalSafeConfig = false
+  private connectedTimestamp = 0
 
   public async connect(config: InterpreterSessionConfig, events: InterpreterProviderEvents): Promise<void> {
     this.manualDisconnect = false
     this.reconnectAttempts = 0
     this.resumptionHandle = undefined
+    this.resolvedModelId = ''
+    this.useMinimalSafeConfig = false
     this.config = config
     this.events = events
     await this.openLiveSocket(false)
+  }
+
+  private buildLiveConfig(modelId: string, systemInstruction: string): LiveConnectConfig {
+    if (!this.config) return { responseModalities: [Modality.AUDIO] }
+
+    const baseConfig: LiveConnectConfig = {
+      responseModalities: [Modality.AUDIO],
+      temperature: this.config.temperature,
+      speechConfig: {
+        voiceConfig: {
+          prebuiltVoiceConfig: {
+            voiceName: this.config.voiceName,
+          },
+        },
+      },
+      systemInstruction,
+      inputAudioTranscription: {},
+      outputAudioTranscription: {},
+    }
+
+    // Safe minimal fallback strips optional parameters if a specific model rejected an advanced field
+    if (this.useMinimalSafeConfig) {
+      return baseConfig
+    }
+
+    const lowerModel = modelId.toLowerCase()
+    // Disable internal thinking delay on Gemini 2.5 Native Audio models for instant <1s voice translation!
+    if (lowerModel.includes('2.5')) {
+      baseConfig.thinkingConfig = {
+        thinkingBudget: 0,
+      }
+    }
+
+    baseConfig.contextWindowCompression = {
+      slidingWindow: {},
+    }
+
+    baseConfig.sessionResumption = this.resumptionHandle
+      ? { handle: this.resumptionHandle }
+      : {}
+
+    baseConfig.realtimeInputConfig = {
+      activityHandling: this.config.noInterruption
+        ? ActivityHandling.NO_INTERRUPTION
+        : ActivityHandling.START_OF_ACTIVITY_INTERRUPTS,
+      automaticActivityDetection: {
+        disabled: false,
+        startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_HIGH,
+        endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_HIGH,
+        prefixPaddingMs: 120,
+        silenceDurationMs: this.config.vadSilenceMs,
+      },
+    }
+
+    return baseConfig
   }
 
   private async openLiveSocket(isResume: boolean): Promise<void> {
@@ -72,30 +135,32 @@ export class GeminiLiveS2STProvider implements IRealtimeInterpreterProvider {
     try {
       this.events.onStatusChange(
         isResume ? 'reconnecting' : 'connecting',
-        isResume ? 'Đang tự động nối lại phiên Cabin (Session Resumption)...' : 'Đang xin cấp Ephemeral Token & mở luồng Gemini Live...',
+        isResume ? 'Đang tự động kết nối lại luồng Cabin...' : 'Đang mở luồng Gemini Live Audio...',
       )
 
       const auth = await this.config.resolveAuth()
-
-      // Auto-verify model against discovered account models to prevent 404 on deprecated preview IDs
-      let modelToUse = this.resolvedModelId || this.config.model.replace(/^models\//, '').trim()
       if (auth.discoveredModels && auth.discoveredModels.length > 0) {
-        const exactMatch = auth.discoveredModels.find((m) => m.id === modelToUse)
+        this.discoveredPool = auth.discoveredModels
+      }
+
+      let modelToUse = this.resolvedModelId || this.config.model.replace(/^models\//, '').trim()
+      if (this.discoveredPool.length > 0) {
+        const exactMatch = this.discoveredPool.find((m) => m.id === modelToUse)
         if (!exactMatch && !isResume) {
-          const bestModel = auth.discoveredModels[0]
+          const bestModel = this.discoveredPool[0]
           this.events.onLog(
-            `Model "${modelToUse}" không có trên tài khoản -> Tự động chuyển sang "${bestModel.id}" (hỗ trợ bidiGenerateContent).`,
+            `Model "${modelToUse}" không khả dụng trên tài khoản -> Tự động chọn "${bestModel.id}".`,
           )
           modelToUse = bestModel.id
         }
-        this.events.onModelResolved?.(modelToUse, auth.discoveredModels)
+        this.events.onModelResolved?.(modelToUse, this.discoveredPool)
       }
       this.resolvedModelId = modelToUse
 
-      const aiClient = new GoogleGenAI({
-        apiKey: auth.credential,
-        httpOptions: { apiVersion: auth.apiVersion },
-      })
+      const aiClient =
+        auth.apiVersion === 'v1alpha'
+          ? new GoogleGenAI({ apiKey: auth.credential, httpOptions: { apiVersion: 'v1alpha' } })
+          : new GoogleGenAI({ apiKey: auth.credential })
 
       const systemInstruction = buildCabinSystemInstruction({
         direction: this.config.direction,
@@ -105,51 +170,15 @@ export class GeminiLiveS2STProvider implements IRealtimeInterpreterProvider {
         customGlossary: this.config.customGlossary,
       })
 
-      const liveConfig: LiveConnectConfig = {
-        responseModalities: [Modality.AUDIO],
-        temperature: this.config.temperature,
-        speechConfig: {
-          voiceConfig: {
-            prebuiltVoiceConfig: {
-              voiceName: this.config.voiceName,
-            },
-          },
-        },
-        systemInstruction,
-        // Mandatory real-time dual subtitles
-        inputAudioTranscription: {},
-        outputAudioTranscription: {},
-        // Mandatory sliding-window compression to prevent 15-minute cutoff & token cost explosion
-        contextWindowCompression: {
-          slidingWindow: {},
-        },
-        // Mandatory seamless session resumption across transient network drops / server rotations
-        sessionResumption: this.resumptionHandle
-          ? { handle: this.resumptionHandle }
-          : {},
-        // Simultaneous Cabin VAD tuning: prevent speaker's next sentence from cutting off AI's current translation
-        realtimeInputConfig: {
-          activityHandling: this.config.noInterruption
-            ? ActivityHandling.NO_INTERRUPTION
-            : ActivityHandling.START_OF_ACTIVITY_INTERRUPTS,
-          automaticActivityDetection: {
-            silenceDurationMs: this.config.vadSilenceMs,
-          },
-        },
-      }
+      const liveConfig = this.buildLiveConfig(modelToUse, systemInstruction)
 
       const connectedSession = await aiClient.live.connect({
         model: modelToUse,
         config: liveConfig,
         callbacks: {
           onopen: () => {
-            this.reconnectAttempts = 0
-            this.events?.onStatusChange('connected', `Đang trực tuyến (${modelToUse})`)
-            this.events?.onLog(
-              auth.isEphemeralToken
-                ? `Kết nối thành công qua Ephemeral Token (${auth.apiVersion}) • Model: ${modelToUse}`
-                : `Kết nối trực tiếp WebSocket (${auth.apiVersion}) • Model: ${modelToUse}`,
-            )
+            this.connectedTimestamp = Date.now()
+            this.events?.onLog(`WebSocket mở thành công (${modelToUse})`)
           },
           onmessage: (msg: LiveServerMessage) => {
             this.handleServerMessage(msg)
@@ -164,15 +193,48 @@ export class GeminiLiveS2STProvider implements IRealtimeInterpreterProvider {
               this.events?.onStatusChange('idle', 'Đã ngắt phiên Cabin.')
               return
             }
-            const reason = closeEvent?.reason ? ` (${closeEvent.reason})` : ` (code ${closeEvent?.code ?? 1006})`
-            this.scheduleAutoReconnect(`Mất kết nối tạm thời${reason}`)
+
+            const code = closeEvent?.code ?? 1006
+            const rawReason = closeEvent?.reason ? closeEvent.reason : `code ${code}`
+            const livedDurationMs = Date.now() - this.connectedTimestamp
+
+            // If socket died immediately (< 4.5s) or rejected config (1007 / 1008 / 1003), fall back to safe minimal config!
+            if ((code === 1007 || code === 1008 || code === 1003 || livedDurationMs < 4500) && !this.useMinimalSafeConfig) {
+              this.useMinimalSafeConfig = true
+              this.resumptionHandle = undefined
+              this.events?.onLog(`Tự động chuyển cấu hình tương thích tối đa (${rawReason})...`)
+              void this.openLiveSocket(true)
+              return
+            }
+
+            this.scheduleAutoReconnect(`Ngắt kết nối (${rawReason})`)
           },
         },
       })
 
       this.session = connectedSession
+      this.reconnectAttempts = 0
+      this.events.onStatusChange('connected', `Đang trực tuyến (${modelToUse}) — Hãy nói vào Mic!`)
     } catch (err) {
       const error = err instanceof Error ? err : new Error(String(err))
+
+      // Automatic fallback if initial connect rejected an advanced parameter or model
+      if (!this.manualDisconnect && !this.useMinimalSafeConfig) {
+        this.useMinimalSafeConfig = true
+        this.resumptionHandle = undefined
+        // Also try next discovered model if current failed setup
+        if (this.discoveredPool.length > 1) {
+          const nextModel = this.discoveredPool.find((m) => m.id !== this.resolvedModelId)
+          if (nextModel) {
+            this.resolvedModelId = nextModel.id
+          }
+        }
+        this.events.onLog(`Đang tự động thử lại với cấu hình tương thích chuẩn (${error.message})...`)
+        this.isConnecting = false
+        await this.openLiveSocket(true)
+        return
+      }
+
       if (!this.manualDisconnect && isResume && this.reconnectAttempts < this.maxReconnectAttempts) {
         this.scheduleAutoReconnect(error.message)
       } else {
@@ -187,7 +249,6 @@ export class GeminiLiveS2STProvider implements IRealtimeInterpreterProvider {
   private handleServerMessage(msg: LiveServerMessage): void {
     if (!this.events) return
 
-    // 1. Track Session Resumption Handle
     if (msg.sessionResumptionUpdate) {
       const { newHandle, resumable } = msg.sessionResumptionUpdate
       if (resumable && newHandle) {
@@ -196,12 +257,10 @@ export class GeminiLiveS2STProvider implements IRealtimeInterpreterProvider {
       }
     }
 
-    // 2. Proactive reconnect hint when Google rotates WebSocket server (`goAway`)
     if (msg.goAway) {
-      this.events.onLog(`Server thông báo chuyển phiên (timeLeft: ${msg.goAway.timeLeft || 'sắp tới'}), chuẩn bị nối mượt...`)
+      this.events.onLog(`Server chuẩn bị chuyển phiên (${msg.goAway.timeLeft || 'sắp tới'})...`)
     }
 
-    // 3. Token usage telemetry
     if (msg.usageMetadata?.totalTokenCount) {
       this.events.onUsage?.(msg.usageMetadata.totalTokenCount)
     }
@@ -209,16 +268,16 @@ export class GeminiLiveS2STProvider implements IRealtimeInterpreterProvider {
     const content = msg.serverContent
     if (!content) return
 
-    // 4. Handle interruption (when Barge-in mode is selected)
     if (content.interrupted) {
       this.events.onInterrupted()
     }
 
-    // 5. Decode Native 24kHz PCM Audio Output chunks
+    // Decode Native 24kHz PCM Audio Output chunks (ignore internal thought text parts)
     if (content.modelTurn?.parts) {
       for (const part of content.modelTurn.parts) {
+        if (part.thought) continue
         const inline = part.inlineData
-        if (inline?.data && (!inline.mimeType || inline.mimeType.startsWith('audio/pcm'))) {
+        if (inline?.data && (!inline.mimeType || inline.mimeType.toLowerCase().startsWith('audio/'))) {
           const rate = extractPcmSampleRate(inline.mimeType)
           const pcmBuffer = base64ToArrayBuffer(inline.data)
           if (pcmBuffer.byteLength > 0) {
@@ -228,7 +287,6 @@ export class GeminiLiveS2STProvider implements IRealtimeInterpreterProvider {
       }
     }
 
-    // 6. Real-time Input Audio Transcription (Speaker Original)
     if (content.interimInputTranscription?.text) {
       this.events.onInputTranscript(
         content.interimInputTranscription.text,
@@ -246,7 +304,6 @@ export class GeminiLiveS2STProvider implements IRealtimeInterpreterProvider {
       this.events.onInputTranscript('', true, false)
     }
 
-    // 7. Real-time Output Audio Transcription (AI Cabin Translation)
     if (content.outputTranscription?.text) {
       this.events.onOutputTranscript(
         content.outputTranscription.text,
@@ -256,7 +313,6 @@ export class GeminiLiveS2STProvider implements IRealtimeInterpreterProvider {
       this.events.onOutputTranscript('', true)
     }
 
-    // 8. Turn / generation completion boundary
     if (content.turnComplete || content.generationComplete) {
       this.events.onTurnComplete()
     }
@@ -265,19 +321,18 @@ export class GeminiLiveS2STProvider implements IRealtimeInterpreterProvider {
   private scheduleAutoReconnect(reason: string): void {
     if (this.manualDisconnect || !this.events) return
     if (this.reconnectAttempts >= this.maxReconnectAttempts) {
-      const err = new Error(`Không thể tự nối lại sau ${this.maxReconnectAttempts} lần thử. Chi tiết: ${reason}`)
+      const err = new Error(`Phiên kết nối bị ngắt: ${reason}`)
       this.events.onStatusChange('error', err.message)
       this.events.onError(err)
       return
     }
 
     this.reconnectAttempts += 1
-    const delayMs = Math.min(800 * Math.pow(1.7, this.reconnectAttempts - 1), 6000)
+    const delayMs = Math.min(900 * Math.pow(1.6, this.reconnectAttempts - 1), 5000)
     this.events.onStatusChange(
       'reconnecting',
-      `${reason} — Đang nối lại lần ${this.reconnectAttempts}/${this.maxReconnectAttempts}...`,
+      `${reason} — Đang nối lại (${this.reconnectAttempts}/${this.maxReconnectAttempts})...`,
     )
-    this.events.onLog(`Tự động kết nối lại sau ${(delayMs / 1000).toFixed(1)}s (Session Resumption)...`)
 
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer)
     this.reconnectTimer = setTimeout(() => {
@@ -316,9 +371,9 @@ export class GeminiLiveS2STProvider implements IRealtimeInterpreterProvider {
       this.session.sendContextUpdate({
         systemInstruction: newSystemInstruction,
       })
-      this.events?.onLog('Đã cập nhật nóng Ngữ cảnh & Từ điển chuyên ngành vào phiên Cabin đang chạy.')
+      this.events?.onLog('Đã cập nhật nóng Ngữ cảnh & Từ điển vào phiên Cabin đang chạy.')
     } catch {
-      this.events?.onLog('Đã lưu Ngữ cảnh & Từ điển (sẽ áp dụng đầy đủ ở lần kết nối tiếp theo).')
+      this.events?.onLog('Đã lưu Ngữ cảnh & Từ điển cho lần kết nối tiếp theo.')
     }
   }
 

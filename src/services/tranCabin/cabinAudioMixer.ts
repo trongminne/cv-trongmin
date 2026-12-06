@@ -28,7 +28,7 @@ class Pcm16kCaptureProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
     this._targetRate = 16000;
-    this._frameSamples = 1024;
+    this._frameSamples = 1600;
     this._outBuffer = new ArrayBuffer(this._frameSamples * 2);
     this._outView = new DataView(this._outBuffer);
     this._writeIndex = 0;
@@ -36,12 +36,14 @@ class Pcm16kCaptureProcessor extends AudioWorkletProcessor {
     this._accumSum = 0;
     this._accumCount = 0;
     this._muted = false;
+    this._preGain = 1.35;
     this.port.onmessage = (e) => {
       if (e.data && e.data.type === 'set-muted') this._muted = Boolean(e.data.muted);
     };
   }
   _push(s) {
-    const c = s > 1 ? 1 : s < -1 ? -1 : s;
+    const b = s * this._preGain;
+    const c = b > 1 ? 1 : b < -1 ? -1 : b;
     const v = c < 0 ? Math.round(c * 32768) : Math.round(c * 32767);
     this._outView.setInt16(this._writeIndex * 2, v, true);
     this._writeIndex += 1;
@@ -105,19 +107,11 @@ export async function listAudioInputDevices(): Promise<AudioInputDeviceInfo[]> {
     }))
 }
 
-/**
- * Broadcast Cabin Web Audio Engine:
- * - Captures Mic or Tab/System Audio via AudioWorklet -> 16kHz PCM16LE Base64
- * - Schedules Gapless 24kHz PCM playback from Gemini Live (`nextStartTime`)
- * - Performs real-time Original + Interpreter mixing with smooth exponential Auto-Ducking
- * - Computes live 20-band waveform bars & RMS meters for both Speaker and AI Interpreter
- */
 export class CabinAudioMixer {
   private audioCtx: AudioContext | null = null
   private mediaStream: MediaStream | null = null
   private sourceNode: MediaStreamAudioSourceNode | null = null
   private workletNode: AudioWorkletNode | null = null
-  private silentSinkGain: GainNode | null = null
 
   private originalGainNode: GainNode | null = null
   private duckingGainNode: GainNode | null = null
@@ -167,12 +161,12 @@ export class CabinAudioMixer {
       if (!navigator.mediaDevices?.getUserMedia) {
         throw new Error('Trình duyệt hiện tại không hỗ trợ truy cập Microphone (getUserMedia).')
       }
+      // Do NOT force sampleRate: 16000 on getUserMedia — let it match native OS rate (48kHz)
+      // to avoid Windows Chromium WASAPI zero-sample mismatch; AudioWorklet downsamples to 16kHz!
       const audioConstraints: MediaTrackConstraints = {
         echoCancellation: this.settings.hardwareNoiseFilter,
         noiseSuppression: this.settings.hardwareNoiseFilter,
         autoGainControl: this.settings.hardwareNoiseFilter,
-        channelCount: 1,
-        sampleRate: 16000,
       }
       if (opts.micDeviceId) {
         audioConstraints.deviceId = { exact: opts.micDeviceId }
@@ -188,7 +182,6 @@ export class CabinAudioMixer {
         throw new Error('Trình duyệt không hỗ trợ bắt âm thanh Tab / Hệ thống (getDisplayMedia). Hãy dùng Chrome hoặc Edge trên máy tính.')
       }
 
-      // Request display media with suppressLocalAudioPlayback so Chrome routes tab audio cleanly through our Cabin Mixer + Auto-Ducking!
       stream = await navigator.mediaDevices.getDisplayMedia({
         video: true,
         audio: {
@@ -200,7 +193,6 @@ export class CabinAudioMixer {
       })
 
       const audioTracks = stream.getAudioTracks()
-      // Immediately release video tracks — we only need the continuous audio stream!
       stream.getVideoTracks().forEach((vTrack) => {
         vTrack.stop()
         stream.removeTrack(vTrack)
@@ -231,7 +223,6 @@ export class CabinAudioMixer {
     }
     this.audioCtx = ctx
 
-    // Load AudioWorklet module (primary public asset + inline Blob fallback)
     const workletUrl = `${import.meta.env.BASE_URL}worklets/pcm16k-capture-processor.js`
     try {
       await ctx.audioWorklet.addModule(workletUrl)
@@ -245,7 +236,6 @@ export class CabinAudioMixer {
       }
     }
 
-    // Build Studio DSP Audio Graph
     const sourceNode = ctx.createMediaStreamSource(stream)
     this.sourceNode = sourceNode
 
@@ -264,8 +254,13 @@ export class CabinAudioMixer {
     this.inputFreqData = new Uint8Array(new ArrayBuffer(inputAnalyser.frequencyBinCount))
     this.outputFreqData = new Uint8Array(new ArrayBuffer(outputAnalyser.frequencyBinCount))
 
-    // 1. Capture branch -> AudioWorklet (unaffected by speaker ducking!)
-    const workletNode = new AudioWorkletNode(ctx, 'pcm16k-capture-processor')
+    // 1. Capture branch -> Connect source directly to worklet -> destination
+    // (worklet outputs[0] is pure 0.0 silence, avoiding 0-gain node culling in Chromium!)
+    const workletNode = new AudioWorkletNode(ctx, 'pcm16k-capture-processor', {
+      numberOfInputs: 1,
+      numberOfOutputs: 1,
+      outputChannelCount: [1],
+    })
     workletNode.port.onmessage = (ev: MessageEvent<{ type?: string; buffer?: ArrayBuffer }>) => {
       if (ev.data?.type === 'pcm16k' && ev.data.buffer && !this.inputMuted) {
         opts.onPcm16kBase64(arrayBufferToBase64(ev.data.buffer))
@@ -273,15 +268,9 @@ export class CabinAudioMixer {
     }
     this.workletNode = workletNode
 
-    // Keep worklet graph alive via 0-gain sink
-    const silentSink = ctx.createGain()
-    silentSink.gain.value = 0
-    this.silentSinkGain = silentSink
-
     sourceNode.connect(inputAnalyser)
-    inputAnalyser.connect(workletNode)
-    workletNode.connect(silentSink)
-    silentSink.connect(ctx.destination)
+    sourceNode.connect(workletNode)
+    workletNode.connect(ctx.destination)
 
     // 2. Original Audio Monitor + Auto-Ducking branch -> Speakers
     const originalGain = ctx.createGain()
@@ -351,17 +340,44 @@ export class CabinAudioMixer {
 
     this.isDuckingCurrentlyActive = shouldDuck
     const targetRatio = shouldDuck ? Math.max(0, Math.min(1, this.settings.duckingFloor)) : 1.0
-    const timeConstant = shouldDuck ? 0.055 : 0.18 // Fast smooth 55ms attack, gentle 180ms broadcast release
+    const timeConstant = shouldDuck ? 0.055 : 0.18
 
     duckNode.gain.cancelScheduledValues(now)
     duckNode.gain.setTargetAtTime(targetRatio, now, timeConstant)
   }
 
   /**
-   * Gapless 24kHz PCM Queue Scheduler:
-   * Decodes signed 16-bit Little-Endian PCM from Gemini Live and schedules
-   * zero-gap playback using `AudioContext.currentTime` (`nextStartTime`).
+   * Plays a brief pleasant two-tone cabin monitor chime so the user can verify speaker output.
    */
+  public async playTestChime(): Promise<void> {
+    const AudioContextCtor =
+      window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
+    const ctx = this.audioCtx || new AudioContextCtor()
+    if (ctx.state === 'suspended') {
+      await ctx.resume()
+    }
+    const now = ctx.currentTime
+    const gain = ctx.createGain()
+    gain.gain.setValueAtTime(0.001, now)
+    gain.gain.exponentialRampToValueAtTime(0.2, now + 0.02)
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.42)
+    gain.connect(this.interpreterGainNode || ctx.destination)
+
+    const osc1 = ctx.createOscillator()
+    osc1.type = 'sine'
+    osc1.frequency.setValueAtTime(523.25, now) // C5
+    osc1.frequency.setValueAtTime(659.25, now + 0.14) // E5
+    osc1.connect(gain)
+    osc1.start(now)
+    osc1.stop(now + 0.44)
+
+    if (!this.audioCtx) {
+      setTimeout(() => {
+        void ctx.close()
+      }, 600)
+    }
+  }
+
   public enqueueAiPcmChunk(pcm16LeBuffer: ArrayBuffer, sampleRate = 24000): void {
     const ctx = this.audioCtx
     const interpreterGain = this.interpreterGainNode
@@ -383,7 +399,6 @@ export class CabinAudioMixer {
     const now = ctx.currentTime
     const isStartingFreshPhrase = this.nextStartTime < now
 
-    // Tiny 1.5ms micro fade-in on the first chunk of a new spoken burst prevents DC offset clicks
     if (isStartingFreshPhrase && sampleCount > 48) {
       const rampSamples = Math.min(36, sampleCount)
       for (let i = 0; i < rampSamples; i++) {
@@ -399,7 +414,7 @@ export class CabinAudioMixer {
     source.connect(interpreterGain)
 
     if (isStartingFreshPhrase) {
-      this.nextStartTime = now + 0.035 // 35ms jitter safety cushion
+      this.nextStartTime = now + 0.035
     }
 
     const startAt = this.nextStartTime
@@ -418,7 +433,6 @@ export class CabinAudioMixer {
     source.onended = () => {
       this.activePlaybackSources.delete(source)
       if (this.activePlaybackSources.size === 0) {
-        // Hold ducking for 240ms across brief inter-chunk breath pauses so background volume never pumps
         if (this.releaseDuckTimer) clearTimeout(this.releaseDuckTimer)
         this.releaseDuckTimer = setTimeout(() => {
           if (this.activePlaybackSources.size === 0) {
@@ -439,7 +453,7 @@ export class CabinAudioMixer {
         src.stop()
         src.disconnect()
       } catch {
-        // Ignore already-ended source
+        // Ignore
       }
     }
     this.activePlaybackSources.clear()
@@ -474,7 +488,7 @@ export class CabinAudioMixer {
       for (let i = 0; i < arr.length; i++) {
         sum += arr[i] * arr[i]
       }
-      return Math.min(1, Math.sqrt(sum / arr.length) * 3.4)
+      return Math.min(1, Math.sqrt(sum / arr.length) * 3.8)
     }
 
     const extractBars = (freq: Uint8Array, muted: boolean): number[] => {
@@ -542,13 +556,5 @@ export class CabinAudioMixer {
     this.originalGainNode = null
     this.duckingGainNode = null
     this.interpreterGainNode = null
-    if (this.silentSinkGain) {
-      try {
-        this.silentSinkGain.disconnect()
-      } catch {
-        // Ignore
-      }
-      this.silentSinkGain = null
-    }
   }
 }
