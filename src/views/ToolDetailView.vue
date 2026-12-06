@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch, type Component } from 'vue'
+import { computed, defineAsyncComponent, ref, watch, type Component } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Icon } from '@iconify/vue'
 import { ArrowLeft, Home, ShieldCheck, ListChecks } from 'lucide-vue-next'
@@ -15,7 +15,10 @@ const route = useRoute()
 const router = useRouter()
 const { isLight, toggleTheme } = useTheme()
 
+const TranCabinTool = defineAsyncComponent(() => import('@/components/tools/TranCabinTool.vue'))
+
 const componentMap: Record<string, Component> = {
+  'tran-cabin': TranCabinTool,
   steganography: SteganographyTool,
   'exif-spy': ExifSpyTool,
   'code-sandbox': CodeSandboxTool,
@@ -120,7 +123,7 @@ watch(
 
       <div class="inline-flex items-center gap-2 rounded-xl border border-emerald-400/35 bg-emerald-400/10 px-3.5 py-2 font-mono text-[11px] text-emerald-300">
         <ShieldCheck class="h-4 w-4 text-emerald-400" />
-        <span>100% Client-Side</span>
+        <span>{{ toolMeta.securityBadge || '100% Client-Side' }}</span>
       </div>
     </section>
 

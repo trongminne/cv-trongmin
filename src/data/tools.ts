@@ -1,4 +1,4 @@
-export type ToolCategory = 'all' | 'security' | 'dev' | 'design'
+export type ToolCategory = 'all' | 'ai' | 'security' | 'dev' | 'design'
 
 export interface ToolMeta {
   slug: string
@@ -13,9 +13,26 @@ export interface ToolMeta {
   badgeBgClass: string
   tags: string[]
   isNew?: boolean
+  securityBadge?: string
 }
 
 export const toolsCatalog: ToolMeta[] = [
+  {
+    slug: 'tran-cabin',
+    name: 'Studio Dịch Cabin Thời Gian Thực (TRAN_CABIN)',
+    shortName: 'Dịch Cabin AI',
+    category: 'ai',
+    categoryLabel: 'AI Realtime S2ST',
+    tagline: 'Native Speech-to-Speech • Gemini Live Bidi WebSocket • AudioWorklet DSP & Auto-Ducking',
+    description:
+      'Phòng dịch cabin đồng thời chuẩn hội nghị quốc tế (~1–2s): truyền luồng âm thanh liên tục từ Mic hoặc Tab Zoom/Meet/YouTube, nhận đồng thời giọng dịch 24kHz liền mạch + phụ đề song ngữ LED và xuất biên bản .TXT/.SRT.',
+    icon: 'fluent-emoji:studio-microphone',
+    accentClass: 'text-cyan-300 border-cyan-400/50 bg-cyan-400/15',
+    badgeBgClass: 'bg-rose-500/15 text-rose-300 border-rose-400/40',
+    tags: ['Gemini Live S2ST', 'AudioWorklet 16kHz', 'Auto-Ducking', 'Tab/Zoom Audio', 'Stage LED'],
+    isNew: true,
+    securityBadge: '0-Hop Live S2ST • Ephemeral v1alpha',
+  },
   {
     slug: 'steganography',
     name: 'Giấu Tin Nhắn Bí Mật Trong Ảnh',

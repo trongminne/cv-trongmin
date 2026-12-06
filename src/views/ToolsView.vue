@@ -15,6 +15,7 @@ const searchInputRef = ref<HTMLInputElement | null>(null)
 
 const categories: { id: ToolCategory; label: string; count: number }[] = [
   { id: 'all', label: 'Tất cả', count: toolsCatalog.length },
+  { id: 'ai', label: 'AI & Realtime', count: toolsCatalog.filter((t) => t.category === 'ai').length },
   { id: 'security', label: 'Bảo mật & Forensics', count: toolsCatalog.filter((t) => t.category === 'security').length },
   { id: 'dev', label: 'Web & Utilities', count: toolsCatalog.filter((t) => t.category === 'dev').length },
   { id: 'design', label: 'UI & Design', count: toolsCatalog.filter((t) => t.category === 'design').length },
@@ -105,7 +106,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
           ref="searchInputRef"
           v-model="searchQuery"
           type="text"
-          placeholder="Tìm công cụ (steganography, exif, gps, sandbox, qr, color)..."
+          placeholder="Tìm công cụ (dịch cabin, gemini live, steganography, exif, sandbox, qr, color)..."
           class="w-full rounded-xl border py-2.5 pr-16 pl-10 text-sm outline-none focus:border-cyan-400"
           style="background: var(--bg-input); border-color: var(--border-subtle); color: var(--text-main)"
         />

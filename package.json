@@ -9,6 +9,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@google/genai": "^3.7.0",
     "@iconify/vue": "^5.0.5",
     "lucide-vue-next": "^0.475.0",
     "three": "^0.173.0",
