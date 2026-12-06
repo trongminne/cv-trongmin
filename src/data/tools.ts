@@ -31,7 +31,7 @@ export const toolsCatalog: ToolMeta[] = [
     badgeBgClass: 'bg-rose-500/15 text-rose-300 border-rose-400/40',
     tags: ['Gemini Live S2ST', 'AudioWorklet 16kHz', 'Auto-Ducking', 'Tab/Zoom Audio', 'Stage LED'],
     isNew: true,
-    securityBadge: '0-Hop Live S2ST • Ephemeral v1alpha',
+    securityBadge: 'Gemini Live S2ST • Realtime Audio',
   },
   {
     slug: 'steganography',

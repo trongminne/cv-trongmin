@@ -1,12 +1,6 @@
 import { GoogleGenAI } from '@google/genai'
 import { FALLBACK_LIVE_MODELS, type LiveModelOption, type ResolvedCabinAuth } from './types'
 
-export interface ServerBackendStatus {
-  backendAvailable: boolean
-  hasServerKey: boolean
-  keyPrefix: string | null
-}
-
 function scoreModel(id: string, displayName: string): number {
   const lower = `${id} ${displayName}`.toLowerCase()
   let score = 10
@@ -23,93 +17,21 @@ function scoreModel(id: string, displayName: string): number {
 }
 
 /**
- * Validates that a user-provided key or token is non-empty without ANY hardcoded
- * `AIza` regex restriction — fully supporting Google AI Studio's new `AQ.Ab8...`
- * Auth Keys, `auth_tokens/...` ephemeral tokens, and classic `AIza...` keys.
+ * Cleans user-entered API Key without blocking `AQ.Ab8...`, `AIza...`, or `auth_tokens/...`.
  */
 export function sanitizeGeminiKey(raw: string): string {
   return raw.trim().replace(/^["']|["']$/g, '').trim()
 }
 
-export async function probeLocalCabinBackend(): Promise<ServerBackendStatus> {
-  try {
-    const controller = new AbortController()
-    const timeout = setTimeout(() => controller.abort(), 2200)
-    const res = await fetch('/api/tran-cabin/status', {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-      signal: controller.signal,
-    })
-    clearTimeout(timeout)
-    if (!res.ok) {
-      return { backendAvailable: false, hasServerKey: false, keyPrefix: null }
-    }
-    const contentType = res.headers.get('content-type') || ''
-    if (!contentType.includes('application/json')) {
-      return { backendAvailable: false, hasServerKey: false, keyPrefix: null }
-    }
-    const data = (await res.json()) as Partial<ServerBackendStatus>
-    return {
-      backendAvailable: Boolean(data.backendAvailable),
-      hasServerKey: Boolean(data.hasServerKey),
-      keyPrefix: data.keyPrefix || null,
-    }
-  } catch {
-    return { backendAvailable: false, hasServerKey: false, keyPrefix: null }
-  }
-}
-
-export async function fetchEphemeralTokenFromEndpoint(endpointUrl: string): Promise<ResolvedCabinAuth> {
-  const res = await fetch(endpointUrl, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-    },
-    body: JSON.stringify({ client: 'tran-cabin-studio' }),
-  })
-
-  const contentType = res.headers.get('content-type') || ''
-  if (!contentType.includes('application/json')) {
-    throw new Error(
-      'Endpoint Ephemeral Token không phản hồi JSON (nếu đang chạy trên GitHub Pages tĩnh, hãy nhập trực tiếp Auth Key AQ.Ab8... trên giao diện hoặc cấu hình URL Token Server ngoài).',
-    )
-  }
-
-  const data = (await res.json()) as {
-    token?: string
-    apiVersion?: 'v1alpha' | 'v1beta'
-    models?: LiveModelOption[]
-    error?: string
-  }
-
-  if (!res.ok || !data.token) {
-    throw new Error(data.error || `Không lấy được Ephemeral Token (HTTP ${res.status}).`)
-  }
-
-  const discoveredModels = Array.isArray(data.models)
-    ? data.models.map((m) => ({ ...m, isVerifiedOnAccount: true }))
-    : undefined
-
-  return {
-    credential: data.token,
-    apiVersion: data.apiVersion || 'v1alpha',
-    isEphemeralToken: true,
-    discoveredModels,
-  }
-}
-
 /**
- * Dynamically lists models supporting `bidiGenerateContent` on the account
- * using `@google/genai` (supports `AQ.Ab8...` and `AIza...` keys).
+ * Queries models supporting `bidiGenerateContent` on the user's Google AI Studio account.
  */
 export async function discoverLiveModelsFromClientKey(rawKey: string): Promise<LiveModelOption[]> {
   const apiKey = sanitizeGeminiKey(rawKey)
   if (!apiKey) {
-    throw new Error('Vui lòng nhập Gemini Auth Key (AQ.Ab8... hoặc AIza...) trước khi quét danh sách model.')
+    throw new Error('Vui lòng nhập Gemini API Key trước khi kiểm tra.')
   }
 
-  // Ephemeral tokens (`auth_tokens/...`) are scoped to BidiGenerateContent WS only, not Models.list
   if (apiKey.startsWith('auth_tokens/')) {
     return FALLBACK_LIVE_MODELS
   }
@@ -137,7 +59,7 @@ export async function discoverLiveModelsFromClientKey(rawKey: string): Promise<L
     found.push({
       id,
       displayName,
-      description: model.description || 'Gemini Live Native Audio (Verified on Account)',
+      description: model.description || 'Gemini Live Native Audio',
       score: scoreModel(id, displayName),
       isVerifiedOnAccount: true,
     })
@@ -148,17 +70,13 @@ export async function discoverLiveModelsFromClientKey(rawKey: string): Promise<L
 }
 
 /**
- * Resolves authentication for static browser mode when the user enters a key directly:
- * 1. Accepts `auth_tokens/...` directly via `v1alpha`.
- * 2. For `AQ.Ab8...` or `AIza...` keys, attempts to mint a `v1alpha` Ephemeral Token
- *    (`ai.authTokens.create`) first for consistent v1alpha session constraints, and
- *    gracefully falls back to using the key directly with `v1alpha` if token minting
- *    is restricted by CORS or account tier.
+ * Resolves authentication from the user-entered Gemini API Key (`AQ.Ab8...`, `AIza...`, or `auth_tokens/...`).
+ * Mints a short-lived `v1alpha` Ephemeral Token when supported, or connects directly via `v1alpha`.
  */
 export async function resolveClientKeyAuth(rawKey: string, preferMintEphemeral = true): Promise<ResolvedCabinAuth> {
   const cleaned = sanitizeGeminiKey(rawKey)
   if (!cleaned) {
-    throw new Error('Chưa có Gemini Auth Key. Hãy nhập Key (AQ.Ab8... hoặc AIza...) hoặc cấu hình .env.local.')
+    throw new Error('Vui lòng nhập Gemini API Key để bắt đầu phiên dịch Cabin.')
   }
 
   if (cleaned.startsWith('auth_tokens/')) {
@@ -173,7 +91,7 @@ export async function resolveClientKeyAuth(rawKey: string, preferMintEphemeral =
   try {
     discoveredModels = await discoverLiveModelsFromClientKey(cleaned)
   } catch {
-    // Model discovery is best-effort; connection will still proceed
+    // Best-effort model check; connection proceeds cleanly
   }
 
   if (preferMintEphemeral) {
@@ -199,7 +117,7 @@ export async function resolveClientKeyAuth(rawKey: string, preferMintEphemeral =
         }
       }
     } catch {
-      // Fallback cleanly to direct v1alpha WebSocket auth with the provided key
+      // Fallback cleanly to direct v1alpha WebSocket connection
     }
   }
 

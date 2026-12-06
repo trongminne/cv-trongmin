@@ -32,7 +32,8 @@ import {
   Clapperboard,
   ChevronDown,
   ChevronUp,
-  Server,
+  ExternalLink,
+  CheckCircle2,
 } from 'lucide-vue-next'
 import { useToast } from '@/composables/useToast'
 import {
@@ -42,11 +43,9 @@ import {
   FALLBACK_LIVE_MODELS,
   QUICK_LANGUAGE_PRESETS,
   type AudioSourceMode,
-  type AuthStrategy,
   type ConnectionStatus,
   type IRealtimeInterpreterProvider,
   type InterpretationDirection,
-  type InterpretationProviderId,
   type LanguagePairPreset,
   type LiveModelOption,
   type ResolvedCabinAuth,
@@ -61,12 +60,10 @@ import {
 } from '@/services/tranCabin/systemPrompt'
 import {
   discoverLiveModelsFromClientKey,
-  fetchEphemeralTokenFromEndpoint,
-  probeLocalCabinBackend,
   resolveClientKeyAuth,
   sanitizeGeminiKey,
 } from '@/services/tranCabin/authAndModels'
-import { createInterpreterProvider, PROVIDER_CATALOG } from '@/services/tranCabin/providers/providerRegistry'
+import { createInterpreterProvider } from '@/services/tranCabin/providers/providerRegistry'
 import {
   CabinAudioMixer,
   listAudioInputDevices,
@@ -79,32 +76,23 @@ const emit = defineEmits<{ log: [text: string] }>()
 const { showToast, copyText } = useToast()
 
 const STORAGE_KEY_API = 'trancabin_gemini_key_v1'
-const STORAGE_KEY_ENDPOINT = 'trancabin_token_endpoint_v1'
 
 // ============================================================================
-// 1. Auth, Provider & Model Discovery State
+// 1. API Key & Model State
 // ============================================================================
-const showEngineDrawer = ref(true)
-const backendProbe = reactive({
-  checked: false,
-  backendAvailable: false,
-  hasServerKey: false,
-  keyPrefix: null as string | null,
-})
-
-const defaultExternalEndpoint = (import.meta.env.VITE_CABIN_TOKEN_ENDPOINT as string | undefined)?.trim() || ''
-const authStrategy = ref<AuthStrategy>('client-key')
+const showApiKeyDrawer = ref(true)
 const clientApiKey = ref('')
 const rememberKeyLocally = ref(false)
 const showApiKeyPlain = ref(false)
-const externalTokenEndpoint = ref(defaultExternalEndpoint || '/api/tran-cabin/token')
+const isKeyVerified = ref(false)
 
-const selectedProviderId = ref<InterpretationProviderId>('gemini-live')
 const availableModels = ref<LiveModelOption[]>([...FALLBACK_LIVE_MODELS])
 const selectedModelId = ref<string>(FALLBACK_LIVE_MODELS[0].id)
 const useCustomModelInput = ref(false)
 const customModelId = ref('')
 const isScanningModels = ref(false)
+
+const hasApiKey = computed(() => Boolean(sanitizeGeminiKey(clientApiKey.value)))
 
 const effectiveModelId = computed(() =>
   useCustomModelInput.value && customModelId.value.trim()
@@ -208,27 +196,8 @@ onMounted(async () => {
   if (savedKey) {
     clientApiKey.value = savedKey
     rememberKeyLocally.value = true
-  }
-  const savedEndpoint = localStorage.getItem(STORAGE_KEY_ENDPOINT)
-  if (savedEndpoint) {
-    externalTokenEndpoint.value = savedEndpoint
-  }
-
-  const probe = await probeLocalCabinBackend()
-  backendProbe.checked = true
-  backendProbe.backendAvailable = probe.backendAvailable
-  backendProbe.hasServerKey = probe.hasServerKey
-  backendProbe.keyPrefix = probe.keyPrefix
-
-  if (probe.backendAvailable && probe.hasServerKey) {
-    authStrategy.value = 'server-ephemeral'
-    showEngineDrawer.value = false
-    emit('log', `Phát hiện GEMINI_API_KEY (${probe.keyPrefix}) từ .env.local — Sẵn sàng cấp Ephemeral Token v1alpha`)
+    showApiKeyDrawer.value = false
     void scanSupportedModels(true)
-  } else if (defaultExternalEndpoint) {
-    authStrategy.value = 'external-endpoint'
-  } else {
-    authStrategy.value = 'client-key'
   }
 
   await refreshMicDevices()
@@ -245,16 +214,11 @@ onBeforeUnmount(() => {
 })
 
 watch([clientApiKey, rememberKeyLocally], ([key, remember]) => {
+  isKeyVerified.value = false
   if (remember && key.trim()) {
     localStorage.setItem(STORAGE_KEY_API, sanitizeGeminiKey(key))
   } else {
     localStorage.removeItem(STORAGE_KEY_API)
-  }
-})
-
-watch(externalTokenEndpoint, (val) => {
-  if (val.trim() && val.trim() !== '/api/tran-cabin/token') {
-    localStorage.setItem(STORAGE_KEY_ENDPOINT, val.trim())
   }
 })
 
@@ -302,24 +266,21 @@ function stopClock() {
 }
 
 // ============================================================================
-// 7. Model Discovery & Auth Resolution
+// 7. API Key Verification & Model Discovery
 // ============================================================================
 async function scanSupportedModels(silent = false) {
+  if (!hasApiKey.value) {
+    if (!silent) {
+      showToast('Vui lòng dán Gemini API Key trước khi kiểm tra!', '🔑')
+    }
+    return
+  }
+
   isScanningModels.value = true
   errorBanner.value = ''
   try {
-    let models: LiveModelOption[] = []
-    if (authStrategy.value === 'server-ephemeral') {
-      const res = await fetch('/api/tran-cabin/models')
-      const data = (await res.json()) as { models?: LiveModelOption[]; error?: string }
-      if (!res.ok) throw new Error(data.error || 'Không thể truy vấn danh sách model từ Server.')
-      models = (data.models || []).map((m) => ({ ...m, isVerifiedOnAccount: true }))
-    } else if (authStrategy.value === 'client-key') {
-      models = await discoverLiveModelsFromClientKey(clientApiKey.value)
-    } else {
-      const tokenRes = await fetchEphemeralTokenFromEndpoint(externalTokenEndpoint.value)
-      models = tokenRes.discoveredModels || FALLBACK_LIVE_MODELS
-    }
+    const models = await discoverLiveModelsFromClientKey(clientApiKey.value)
+    isKeyVerified.value = true
 
     if (models.length > 0) {
       availableModels.value = models
@@ -327,13 +288,14 @@ async function scanSupportedModels(silent = false) {
         selectedModelId.value = models[0].id
       }
       if (!silent) {
-        showToast(`Đã tìm thấy ${models.length} model hỗ trợ Gemini Live Audio!`, '✓')
+        showToast(`API Key hợp lệ! Đã tải ${models.length} model Live Audio.`, '✓')
       }
-      emit('log', `Quét thành công ${models.length} model bidiGenerateContent (ưu tiên: ${models[0].id})`)
+      emit('log', `Xác thực API Key thành công (${models.length} model khả dụng)`)
     }
   } catch (err) {
+    isKeyVerified.value = false
     if (!silent) {
-      const msg = err instanceof Error ? err.message : 'Lỗi quét danh sách model.'
+      const msg = err instanceof Error ? err.message : 'API Key không hợp lệ hoặc không thể kiểm tra.'
       showToast(msg, '⚠️')
       errorBanner.value = msg
     }
@@ -342,15 +304,26 @@ async function scanSupportedModels(silent = false) {
   }
 }
 
+async function pasteApiKeyFromClipboard() {
+  try {
+    const text = await navigator.clipboard.readText()
+    if (text.trim()) {
+      clientApiKey.value = sanitizeGeminiKey(text)
+      showToast('Đã dán API Key từ bộ nhớ tạm!', '✓')
+    }
+  } catch {
+    showToast('Trình duyệt chặn đọc tự động, hãy nhấn Ctrl+V vào ô nhập.', 'ℹ️')
+  }
+}
+
+function clearApiKey() {
+  clientApiKey.value = ''
+  isKeyVerified.value = false
+  localStorage.removeItem(STORAGE_KEY_API)
+  showToast('Đã xóa API Key.', '✓')
+}
+
 async function resolveSessionAuth(): Promise<ResolvedCabinAuth> {
-  if (authStrategy.value === 'server-ephemeral') {
-    return fetchEphemeralTokenFromEndpoint('/api/tran-cabin/token')
-  }
-  if (authStrategy.value === 'external-endpoint') {
-    const url = externalTokenEndpoint.value.trim()
-    if (!url) throw new Error('Vui lòng nhập URL Endpoint cấp Ephemeral Token.')
-    return fetchEphemeralTokenFromEndpoint(url)
-  }
   return resolveClientKeyAuth(clientApiKey.value, true)
 }
 
@@ -470,9 +443,9 @@ async function startCabinSession() {
     return
   }
 
-  if (authStrategy.value === 'client-key' && !sanitizeGeminiKey(clientApiKey.value)) {
-    showEngineDrawer.value = true
-    const msg = 'Vui lòng dán Gemini Auth Key (AQ.Ab8... hoặc AIza...) hoặc cấu hình GEMINI_API_KEY trong .env.local!'
+  if (!hasApiKey.value) {
+    showApiKeyDrawer.value = true
+    const msg = 'Vui lòng nhập Gemini API Key để bắt đầu phiên dịch Cabin!'
     errorBanner.value = msg
     showToast(msg, '🔑')
     return
@@ -505,9 +478,10 @@ async function startCabinSession() {
     await refreshMicDevices()
 
     // 2. Connect Realtime S2ST Provider (0-Hop WebSocket to Gemini Live)
-    const provider = createInterpreterProvider(selectedProviderId.value)
+    const provider = createInterpreterProvider('gemini-live')
     activeProvider = provider
     hasResumptionHandle.value = false
+    showApiKeyDrawer.value = false
     startClock()
 
     await provider.connect(
@@ -869,16 +843,20 @@ function clearTranscriptHistory() {
             <span>Stage Mode (LED Hội Trường)</span>
           </button>
 
-          <!-- Auth & Engine Config Drawer Toggle -->
+          <!-- API Key Drawer Toggle -->
           <button
             type="button"
             class="inline-flex cursor-pointer items-center gap-1.5 rounded-2xl border px-3.5 py-3 text-xs font-semibold transition hover:border-cyan-400"
-            style="border-color: var(--border-subtle); background: var(--bg-input); color: var(--text-muted)"
-            @click="showEngineDrawer = !showEngineDrawer"
+            :style="
+              hasApiKey
+                ? 'border-color: rgba(52, 211, 153, 0.4); background: rgba(52, 211, 153, 0.1); color: #6ee7b7'
+                : 'border-color: rgba(251, 191, 36, 0.45); background: rgba(251, 191, 36, 0.1); color: #fcd34d'
+            "
+            @click="showApiKeyDrawer = !showApiKeyDrawer"
           >
-            <KeyRound class="h-4 w-4 text-amber-400" />
-            <span class="hidden sm:inline">Auth & Model</span>
-            <ChevronUp v-if="showEngineDrawer" class="h-3.5 w-3.5" />
+            <KeyRound class="h-4 w-4" />
+            <span>{{ hasApiKey ? 'API Key ✓' : 'Nhập API Key' }}</span>
+            <ChevronUp v-if="showApiKeyDrawer" class="h-3.5 w-3.5" />
             <ChevronDown v-else class="h-3.5 w-3.5" />
           </button>
         </div>
@@ -907,226 +885,98 @@ function clearTranscriptHistory() {
     </section>
 
     <!-- ================================================================== -->
-    <!-- 2. AUTH KEY (AQ.Ab8... / EPHEMERAL v1alpha) & MODEL ADAPTER DRAWER -->
+    <!-- 2. FOCUSED GEMINI API KEY PANEL                                    -->
     <!-- ================================================================== -->
     <Transition name="fade">
-      <section v-if="showEngineDrawer" class="cyber-glass rounded-3xl p-5 sm:p-6">
-        <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h2 class="font-heading flex items-center gap-2 text-base font-bold sm:text-lg">
-              <KeyRound class="h-5 w-5 text-amber-400" />
-              <span>Xác thực Bảo mật (`v1alpha`) & Lõi AI Provider Adapter</span>
-            </h2>
-            <p class="mt-0.5 text-xs" style="color: var(--text-muted)">
-              Hỗ trợ chuẩn Auth Key mới <code class="text-cyan-300">AQ.Ab8...</code>, Ephemeral Token <code class="text-emerald-300">auth_tokens/...</code> từ <code class="text-cyan-300">.env.local</code>, và tự động dò Model <code class="text-cyan-300">bidiGenerateContent</code>.
-            </p>
+      <section v-if="showApiKeyDrawer" class="cyber-glass rounded-3xl p-5">
+        <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-2">
+            <KeyRound class="h-4 w-4 text-cyan-400" />
+            <h2 class="font-heading text-sm font-bold sm:text-base">Gemini API Key</h2>
+            <span
+              v-if="isKeyVerified"
+              class="inline-flex items-center gap-1 rounded-full border border-emerald-400/40 bg-emerald-400/15 px-2.5 py-0.5 font-mono text-[10px] font-bold text-emerald-300"
+            >
+              <CheckCircle2 class="h-3 w-3" /> Đã xác thực
+            </span>
+            <span
+              v-else-if="hasApiKey"
+              class="rounded-full border border-cyan-400/35 bg-cyan-400/12 px-2.5 py-0.5 font-mono text-[10px] font-bold text-cyan-300"
+            >
+              Đã nhập Key
+            </span>
           </div>
 
-          <span
-            v-if="backendProbe.hasServerKey"
-            class="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/40 bg-emerald-400/15 px-3 py-1 font-mono text-[11px] font-bold text-emerald-300"
+          <a
+            href="https://aistudio.google.com/apikey"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="inline-flex items-center gap-1 font-mono text-xs text-cyan-400 hover:underline"
           >
-            <ShieldCheck class="h-3.5 w-3.5" />
-            .env.local Ready ({{ backendProbe.keyPrefix }})
-          </span>
+            <span>Lấy API Key tại Google AI Studio</span>
+            <ExternalLink class="h-3.5 w-3.5" />
+          </a>
         </div>
 
-        <div class="grid grid-cols-1 gap-5 lg:grid-cols-12">
-          <!-- Auth Mode Column (7 cols) -->
-          <div class="space-y-3 lg:col-span-7">
-            <label class="block font-mono text-[11px] font-bold uppercase" style="color: var(--text-dim)">
-              Phương thức Xác thực Gemini Live (0-Hop WebSocket)
-            </label>
-
-            <div class="grid grid-cols-1 gap-2 sm:grid-cols-3">
+        <div class="flex flex-col gap-2.5 sm:flex-row">
+          <div class="relative flex-1">
+            <input
+              v-model="clientApiKey"
+              :type="showApiKeyPlain ? 'text' : 'password'"
+              :disabled="isSessionActive"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="Dán Gemini API Key của bạn vào đây (hỗ trợ cả AQ.Ab8... và AIza...)"
+              class="w-full rounded-2xl border py-2.5 pr-20 pl-4 font-mono text-xs outline-none focus:border-cyan-400 disabled:opacity-60"
+              style="border-color: var(--border-subtle); background: var(--bg-input); color: var(--text-main)"
+            />
+            <div class="absolute top-1/2 right-2.5 flex -translate-y-1/2 items-center gap-1">
+              <button
+                v-if="!hasApiKey && !isSessionActive"
+                type="button"
+                class="cursor-pointer rounded-lg px-2 py-1 font-mono text-[10px] font-bold text-cyan-300 hover:bg-cyan-400/15"
+                @click="pasteApiKeyFromClipboard"
+              >
+                Dán
+              </button>
+              <button
+                v-else-if="hasApiKey && !isSessionActive"
+                type="button"
+                title="Xóa API Key"
+                class="cursor-pointer rounded-lg p-1 text-slate-400 hover:text-rose-400"
+                @click="clearApiKey"
+              >
+                <Trash2 class="h-3.5 w-3.5" />
+              </button>
               <button
                 type="button"
-                class="cursor-pointer rounded-2xl border p-3 text-left transition"
-                :style="
-                  authStrategy === 'server-ephemeral'
-                    ? 'border-color: var(--accent-cyan); background: var(--accent-cyan-dim)'
-                    : 'border-color: var(--border-subtle); background: var(--bg-input)'
-                "
-                @click="authStrategy = 'server-ephemeral'"
+                :title="showApiKeyPlain ? 'Ẩn API Key' : 'Hiện API Key'"
+                class="cursor-pointer rounded-lg p-1 text-slate-400 hover:text-cyan-400"
+                @click="showApiKeyPlain = !showApiKeyPlain"
               >
-                <div class="flex items-center justify-between font-mono text-xs font-bold text-emerald-400">
-                  <span>.env.local Server</span>
-                  <ShieldCheck class="h-4 w-4" />
-                </div>
-                <p class="mt-1 text-[11px]" style="color: var(--text-muted)">
-                  {{ backendProbe.hasServerKey ? 'Đã sẵn sàng cấp Ephemeral Token' : 'Dùng khi chạy local npm run dev' }}
-                </p>
+                <EyeOff v-if="showApiKeyPlain" class="h-4 w-4" />
+                <Eye v-else class="h-4 w-4" />
               </button>
-
-              <button
-                type="button"
-                class="cursor-pointer rounded-2xl border p-3 text-left transition"
-                :style="
-                  authStrategy === 'client-key'
-                    ? 'border-color: var(--accent-cyan); background: var(--accent-cyan-dim)'
-                    : 'border-color: var(--border-subtle); background: var(--bg-input)'
-                "
-                @click="authStrategy = 'client-key'"
-              >
-                <div class="flex items-center justify-between font-mono text-xs font-bold text-cyan-400">
-                  <span>Nhập Key Trên UI</span>
-                  <KeyRound class="h-4 w-4" />
-                </div>
-                <p class="mt-1 text-[11px]" style="color: var(--text-muted)">
-                  Hỗ trợ AQ.Ab8..., AIza... (Web tĩnh GitHub Pages)
-                </p>
-              </button>
-
-              <button
-                type="button"
-                class="cursor-pointer rounded-2xl border p-3 text-left transition"
-                :style="
-                  authStrategy === 'external-endpoint'
-                    ? 'border-color: var(--accent-cyan); background: var(--accent-cyan-dim)'
-                    : 'border-color: var(--border-subtle); background: var(--bg-input)'
-                "
-                @click="authStrategy = 'external-endpoint'"
-              >
-                <div class="flex items-center justify-between font-mono text-xs font-bold text-purple-400">
-                  <span>Token API Ngoài</span>
-                  <Server class="h-4 w-4" />
-                </div>
-                <p class="mt-1 text-[11px]" style="color: var(--text-muted)">
-                  Gọi Vercel / Worker cấp auth_tokens/...
-                </p>
-              </button>
-            </div>
-
-            <!-- Strategy 1 Details -->
-            <div
-              v-if="authStrategy === 'server-ephemeral'"
-              class="rounded-2xl border p-3.5 text-xs leading-relaxed"
-              style="border-color: var(--border-subtle); background: var(--bg-input); color: var(--text-muted)"
-            >
-              <template v-if="backendProbe.hasServerKey">
-                <span class="font-bold text-emerald-400">✓ Đã kết nối kho khóa `.env.local` ({{ backendProbe.keyPrefix }}):</span>
-                Mỗi phiên họp sẽ tự động gọi <code>POST /api/tran-cabin/token</code> để xin <strong>Ephemeral Token ngắn hạn (`v1alpha`)</strong> mà không bao giờ lộ key gốc ra trình duyệt.
-              </template>
-              <template v-else>
-                <span class="font-bold text-amber-400">⚠ Chưa phát hiện `.env.local` trên Server hiện tại:</span>
-                Nếu bạn đang chạy local, hãy tạo file <code>.env.local</code> với dòng <code>GEMINI_API_KEY=AQ.Ab8...</code>. Nếu đang mở trên <strong>GitHub Pages tĩnh</strong>, hãy chuyển sang tab <strong>"Nhập Key Trên UI"</strong> bên cạnh.
-              </template>
-            </div>
-
-            <!-- Strategy 2 Details: Direct Key Input (AQ.Ab8... / AIza...) -->
-            <div v-else-if="authStrategy === 'client-key'" class="space-y-2">
-              <div class="relative">
-                <input
-                  v-model="clientApiKey"
-                  :type="showApiKeyPlain ? 'text' : 'password'"
-                  autocomplete="off"
-                  spellcheck="false"
-                  placeholder="Dán Google AI Studio Key (AQ.Ab8... hoặc AIza... hoặc auth_tokens/...)"
-                  class="w-full rounded-2xl border py-2.5 pr-11 pl-4 font-mono text-xs outline-none focus:border-cyan-400"
-                  style="border-color: var(--border-subtle); background: var(--bg-input); color: var(--text-main)"
-                />
-                <button
-                  type="button"
-                  class="absolute top-1/2 right-3 -translate-y-1/2 cursor-pointer text-slate-400 hover:text-cyan-400"
-                  @click="showApiKeyPlain = !showApiKeyPlain"
-                >
-                  <EyeOff v-if="showApiKeyPlain" class="h-4 w-4" />
-                  <Eye v-else class="h-4 w-4" />
-                </button>
-              </div>
-              <div class="flex flex-wrap items-center justify-between gap-2 text-[11px]" style="color: var(--text-dim)">
-                <label class="inline-flex cursor-pointer items-center gap-2">
-                  <input v-model="rememberKeyLocally" type="checkbox" class="accent-cyan-400" />
-                  <span>Ghi nhớ trên trình duyệt máy này (Bỏ tích = Chỉ lưu RAM tự xóa khi đóng tab)</span>
-                </label>
-                <span class="text-emerald-400">Không chặn regex AIza • Tương thích AQ.Ab8...</span>
-              </div>
-            </div>
-
-            <!-- Strategy 3 Details: External Ephemeral Token URL -->
-            <div v-else class="space-y-1.5">
-              <input
-                v-model="externalTokenEndpoint"
-                type="url"
-                placeholder="https://your-backend.vercel.app/api/tran-cabin/token"
-                class="w-full rounded-2xl border px-4 py-2.5 font-mono text-xs outline-none focus:border-cyan-400"
-                style="border-color: var(--border-subtle); background: var(--bg-input); color: var(--text-main)"
-              />
-              <p class="text-[11px]" style="color: var(--text-dim)">
-                Endpoint nhận <code>POST</code> và trả JSON <code>{"token": "auth_tokens/...", "apiVersion": "v1alpha"}</code>.
-              </p>
             </div>
           </div>
 
-          <!-- Provider Adapter & Auto Model Selector Column (5 cols) -->
-          <div class="space-y-3 lg:col-span-5">
-            <div>
-              <label class="mb-1.5 block font-mono text-[11px] font-bold uppercase" style="color: var(--text-dim)">
-                Kiến trúc Mở — S2ST Provider Adapter
-              </label>
-              <select
-                v-model="selectedProviderId"
-                :disabled="isSessionActive"
-                class="w-full rounded-2xl border px-3.5 py-2.5 text-xs font-semibold outline-none focus:border-cyan-400"
-                style="border-color: var(--border-subtle); background: var(--bg-input); color: var(--text-main)"
-              >
-                <option
-                  v-for="prov in PROVIDER_CATALOG"
-                  :key="prov.id"
-                  :value="prov.id"
-                  :disabled="!prov.isAvailable"
-                >
-                  {{ prov.label }} ({{ prov.transportLabel }}){{ !prov.isAvailable ? ' — Mở rộng sau' : '' }}
-                </option>
-              </select>
-            </div>
+          <button
+            type="button"
+            :disabled="!hasApiKey || isScanningModels || isSessionActive"
+            class="inline-flex shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-2xl border border-cyan-400/40 bg-cyan-400/12 px-4 py-2.5 font-mono text-xs font-bold text-cyan-200 transition hover:bg-cyan-400/22 disabled:opacity-45"
+            @click="scanSupportedModels(false)"
+          >
+            <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': isScanningModels }" />
+            <span>Kiểm tra Key</span>
+          </button>
+        </div>
 
-            <div>
-              <div class="mb-1.5 flex items-center justify-between">
-                <label class="font-mono text-[11px] font-bold uppercase" style="color: var(--text-dim)">
-                  Model Live Audio (`bidiGenerateContent`)
-                </label>
-                <div class="flex items-center gap-2">
-                  <button
-                    type="button"
-                    class="cursor-pointer font-mono text-[11px] text-cyan-400 hover:underline"
-                    @click="useCustomModelInput = !useCustomModelInput"
-                  >
-                    {{ useCustomModelInput ? 'Chọn từ danh sách' : 'Nhập ID tùy chỉnh' }}
-                  </button>
-                  <button
-                    type="button"
-                    :disabled="isScanningModels || isSessionActive"
-                    class="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-cyan-400/40 bg-cyan-400/10 px-2 py-0.5 font-mono text-[11px] font-bold text-cyan-300 transition hover:bg-cyan-400/20 disabled:opacity-50"
-                    @click="scanSupportedModels(false)"
-                  >
-                    <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': isScanningModels }" />
-                    <span>Quét Model</span>
-                  </button>
-                </div>
-              </div>
-
-              <input
-                v-if="useCustomModelInput"
-                v-model="customModelId"
-                type="text"
-                placeholder="VD: gemini-2.5-flash-native-audio-preview-12-2025"
-                class="w-full rounded-2xl border px-3.5 py-2.5 font-mono text-xs outline-none focus:border-cyan-400"
-                style="border-color: var(--border-subtle); background: var(--bg-input); color: var(--text-main)"
-              />
-              <select
-                v-else
-                v-model="selectedModelId"
-                :disabled="isSessionActive"
-                class="w-full rounded-2xl border px-3.5 py-2.5 font-mono text-xs outline-none focus:border-cyan-400"
-                style="border-color: var(--border-subtle); background: var(--bg-input); color: var(--text-main)"
-              >
-                <option v-for="m in availableModels" :key="m.id" :value="m.id">
-                  {{ m.isVerifiedOnAccount ? '✓ ' : '' }}{{ m.id }}
-                </option>
-              </select>
-            </div>
-          </div>
+        <div class="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px]" style="color: var(--text-dim)">
+          <label class="inline-flex cursor-pointer items-center gap-2">
+            <input v-model="rememberKeyLocally" type="checkbox" class="accent-cyan-400" />
+            <span>Lưu API Key trên trình duyệt máy này (Bỏ tích = Tự xóa ngay khi đóng tab)</span>
+          </label>
+          <span>Kết nối trực tiếp trình duyệt → Google Gemini Live</span>
         </div>
       </section>
     </Transition>
@@ -1240,21 +1090,58 @@ function clearTranscriptHistory() {
             </button>
           </div>
 
-          <!-- Cabin Voice Selector -->
-          <div>
-            <label class="mb-1 block font-mono text-[10px] font-bold uppercase" style="color: var(--text-dim)">
-              Giọng đọc Phiên dịch viên Cabin (`PrebuiltVoiceConfig`)
-            </label>
-            <select
-              v-model="selectedVoiceId"
-              :disabled="isSessionActive"
-              class="w-full rounded-xl border px-3 py-2 text-xs font-semibold outline-none focus:border-cyan-400 disabled:opacity-60"
-              style="border-color: var(--border-subtle); background: var(--bg-input); color: var(--text-main)"
-            >
-              <option v-for="voice in CABIN_VOICES" :key="voice.id" :value="voice.id">
-                🎙️ {{ voice.name }} ({{ voice.genderHint }}) — {{ voice.styleVi }}
-              </option>
-            </select>
+          <!-- Cabin Voice & Live Model Selector -->
+          <div class="space-y-2.5">
+            <div>
+              <label class="mb-1 block font-mono text-[10px] font-bold uppercase" style="color: var(--text-dim)">
+                Giọng đọc Phiên dịch viên Cabin
+              </label>
+              <select
+                v-model="selectedVoiceId"
+                :disabled="isSessionActive"
+                class="w-full rounded-xl border px-3 py-2 text-xs font-semibold outline-none focus:border-cyan-400 disabled:opacity-60"
+                style="border-color: var(--border-subtle); background: var(--bg-input); color: var(--text-main)"
+              >
+                <option v-for="voice in CABIN_VOICES" :key="voice.id" :value="voice.id">
+                  🎙️ {{ voice.name }} ({{ voice.genderHint }}) — {{ voice.styleVi }}
+                </option>
+              </select>
+            </div>
+
+            <div>
+              <div class="mb-1 flex items-center justify-between">
+                <label class="font-mono text-[10px] font-bold uppercase" style="color: var(--text-dim)">
+                  Model Gemini Live Audio
+                </label>
+                <button
+                  type="button"
+                  class="cursor-pointer font-mono text-[10px] text-cyan-400 hover:underline"
+                  @click="useCustomModelInput = !useCustomModelInput"
+                >
+                  {{ useCustomModelInput ? 'Chọn danh sách' : 'Nhập mã khác' }}
+                </button>
+              </div>
+              <input
+                v-if="useCustomModelInput"
+                v-model="customModelId"
+                :disabled="isSessionActive"
+                type="text"
+                placeholder="VD: gemini-2.5-flash-native-audio-preview-12-2025"
+                class="w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none focus:border-cyan-400 disabled:opacity-60"
+                style="border-color: var(--border-subtle); background: var(--bg-input); color: var(--text-main)"
+              />
+              <select
+                v-else
+                v-model="selectedModelId"
+                :disabled="isSessionActive"
+                class="w-full rounded-xl border px-3 py-2 font-mono text-xs outline-none focus:border-cyan-400 disabled:opacity-60"
+                style="border-color: var(--border-subtle); background: var(--bg-input); color: var(--text-main)"
+              >
+                <option v-for="m in availableModels" :key="m.id" :value="m.id">
+                  {{ m.isVerifiedOnAccount ? '✓ ' : '' }}{{ m.id }}
+                </option>
+              </select>
+            </div>
           </div>
         </div>
 
